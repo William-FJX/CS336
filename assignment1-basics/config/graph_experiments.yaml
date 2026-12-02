@@ -1,7 +1,7 @@
 plot_loss: validation  # validation or training; both are next-token cross-entropy
 defaults:
   seed: 0
-  device: cpu           # cpu, cuda (Colab GPU), or mps (Apple Silicon)
+  device: cuda           # cpu, cuda (Colab GPU), or mps (Apple Silicon)
   compile: false
   ablation: null        # null = standard Transformer; postnorm, norms, nope, or silu
   data:                 # Full TinyStories with the repo's BPE. Each limit selects a prefix; null = whole split.
@@ -9,7 +9,7 @@ defaults:
     # uv run --python 3.11 python script/prepare_tinystories.py
     train_path: data/full/TinyStoriesV2-GPT4-train.bin
     val_path: data/full/TinyStoriesV2-GPT4-valid.bin
-    train_token_limit: 500000000  # First 500M of 541,232,358 training tokens.
+    train_token_limit: 10000000   # First 10M of 541,232,358 training tokens.
     val_token_limit: 5000000     # First 5M of 5,465,918 validation tokens.
   model:
     vocab_size: 10000   # Must cover all IDs in both data files.
@@ -23,38 +23,36 @@ defaults:
     max_lr: 0.01
     min_lr: 0.0001
     warmup_iters: 5
-    cosine_cycle_iters: 500
+    cosine_cycle_iters: 200
     betas: [0.9, 0.95]
     eps: 1.0e-8
     max_l2_norm: 1.0
     weight_decay: 0.01
   trainer:
-    max_iteration: 500  # Each update predicts batch_size x model.context_length tokens.
+    max_iteration: 200  # Each update predicts batch_size x model.context_length tokens.
     batch_size: 8
     print_frequency: 5  # Record training loss every N updates.
     val_frequency: 5    # Record validation loss every N updates.
+    val_batches: 40     # Average 40 batches x 8 sequences x 32 predictions = 10,240 per point.
     save_frequency: 0   # 0 disables checkpoints.
     resume: false
     load_ckpt_path: null
   graph:
+    objective: input_triplet  # input_triplet (embedding distances) or prefix_logit (next-token scores)
     loss_weight: 0.0    # 0 = baseline; skip graph construction and sampling.
     type: pretext       # pretext = left context; context = both sides
-    context_length: 1   # Tokens on each side used by the chosen rule
+    context_length: 2   # Shared prefix length for both graph runs
     token_limit: 5000000   # First n training IDs for graph construction.
     max_successors: 10000 # Skip contexts with more distinct targets; null = no cap
-    batch_size: 64      # Anchors sampled per optimizer update
-    num_negatives: 8    # Per anchor; positive = strongest edge, ties sampled uniformly
+    batch_size: 64      # Sample 64 anchors, or up to 64 eligible prefix positions
+    num_negatives: 8    # Per anchor or prefix position
+    logit_margin: graph_log_ratio  # log((1 + positive edge count)/(1 + negative edge count)); numeric = fixed margin
     margin_scale: 10.0  # log(1 + (ratio gap / margin_scale)^2)
 
 # Each name is a legend label. Copy a block and give it a new name to add a curve.
 experiments:
   baseline: {}
-  left-two, 0.01:
-    graph: {type: pretext, context_length: 2, loss_weight: 0.01}
-  one-each-side, 0.01:
-    graph: {type: context, context_length: 1, loss_weight: 0.01}
-  left-two, 1:
-    graph: {type: pretext, context_length: 2, loss_weight: 1}
-  left-two, 10:
-    graph: {type: pretext, context_length: 2, loss_weight: 10}
-  
+  input-triplet, weight 0.1:
+    graph: {objective: input_triplet, loss_weight: 0.1}
+  prefix-logit, weight 0.1:
+    graph: {objective: prefix_logit, loss_weight: 0.1}

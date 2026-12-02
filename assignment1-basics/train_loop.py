@@ -11,7 +11,7 @@ import wandb
 
 from torch.utils.tensorboard.writer import SummaryWriter
 from cs336_basics.graph import build_shared_pretext_graph, build_shared_context_graph
-from cs336_basics.graph_loss import GraphTripletLoss
+from cs336_basics.graph_loss import GraphTripletLoss, PrefixLogitLoss
 from cs336_basics.tokenizer import Tokenizer
 from cs336_basics.module import *
 from cs336_basics.optimizer import AdamW
@@ -25,6 +25,14 @@ def build_graph_loss(train_data, graph):
         return None
     if graph.loss_weight < 0:
         raise ValueError("graph.loss_weight must be nonnegative.")
+    objective = graph.get("objective", "input_triplet")
+    if objective == "prefix_logit":
+        if graph.type != "pretext":
+            raise ValueError("prefix_logit requires graph.type: pretext (left context only).")
+        return PrefixLogitLoss(train_data[:graph.token_limit], graph.context_length,
+                               graph.max_successors, graph.logit_margin)
+    if objective != "input_triplet":
+        raise ValueError("graph.objective must be 'input_triplet' or 'prefix_logit'.")
     builders = {"pretext": build_shared_pretext_graph, "context": build_shared_context_graph}
     if graph.type not in builders:
         raise ValueError("graph.type must be 'pretext' or 'context'.")
@@ -190,19 +198,22 @@ def build_model(config: dict):
     return model
 
 
-def val_model(model: nn.Module, val_data: np.array, config: dict, device: str):
+def val_model(model: nn.Module, val_data: np.array, config: dict, device: str, extra_batch_rng=None):
+    num_batches = config.trainer.get('val_batches', 1)
+    if type(num_batches) is not int or num_batches < 1:
+        raise ValueError("trainer.val_batches must be a positive integer.")
     model.eval()
-    input_batch_data, target_batch_data = get_batch(
-        dataset=val_data,
-        batch_size=config.trainer.batch_size,
-        context_length=config.model.context_length,
-        device=device
-    )
+    losses = []
     with torch.no_grad():
-        pred_betch_data = model(input_batch_data)
-        val_loss = cross_entropy_loss(inputs=pred_betch_data, targets=target_batch_data)
+        for i in range(num_batches):
+            # Keep the original first draw. Extra validation draws shouldn't change future training batches.
+            inputs, targets = get_batch(
+                val_data, config.trainer.batch_size, config.model.context_length, device,
+                rng=extra_batch_rng if i > 0 else None,
+            )
+            losses.append(cross_entropy_loss(inputs=model(inputs), targets=targets))
     model.train()
-    return val_loss
+    return torch.stack(losses).mean()
 
 def val_model_all(model: nn.Module, val_data: np.array, config: dict, device: str):
     model.eval()
@@ -280,6 +291,7 @@ def train(config_path: str, output_dir=None):
     logger.info(f"Validation pool: {len(valid_data):,} of {val_total:,} tokens")
     graph = config.get('graph')
     graph_loss_fn = build_graph_loss(train_data, graph)
+    extra_val_rng = np.random.default_rng(config.get('seed'))
 
     # Start training.
     for it in range(start_iteration, config.trainer.max_iteration + 1):
@@ -298,9 +310,15 @@ def train(config_path: str, output_dir=None):
         lm_loss = cross_entropy_loss(inputs=predict_batch_data, targets=target_batch_data)
         loss = lm_loss
         if graph_loss_fn is not None:
-            graph_loss = graph_loss_fn(
-                model.token_embeddings.weight, batch_size=graph.batch_size, num_negatives=graph.num_negatives
-            )
+            if isinstance(graph_loss_fn, PrefixLogitLoss):
+                graph_loss, eligible_count, active_fraction = graph_loss_fn(
+                    predict_batch_data, input_batch_data, target_batch_data,
+                    batch_size=graph.batch_size, num_negatives=graph.num_negatives,
+                )
+            else:
+                graph_loss = graph_loss_fn(
+                    model.token_embeddings.weight, batch_size=graph.batch_size, num_negatives=graph.num_negatives
+                )
             loss = lm_loss + graph.loss_weight * graph_loss
         optimizer.zero_grad()
         loss.backward()
@@ -334,13 +352,17 @@ def train(config_path: str, output_dir=None):
             if graph_loss_fn is not None:
                 writer.add_scalar('graph loss', graph_loss.item(), it)
                 writer.add_scalar('total loss', loss.item(), it)
+                if isinstance(graph_loss_fn, PrefixLogitLoss):
+                    writer.add_scalar('graph/eligible positions', eligible_count, it)
+                    if eligible_count:
+                        writer.add_scalar('graph/active pair fraction', active_fraction.item(), it)
             writer.add_scalar('lr', lr, it)
             writer.add_scalar('l2norm', l2_norm, it)
 
         
         # Evaluation.
         if it % config.trainer.val_frequency == 0 or it == config.trainer.max_iteration:
-            val_loss = val_model(model, valid_data, config, device)
+            val_loss = val_model(model, valid_data, config, device, extra_val_rng)
             logger.info(f"Iteration: {it}, val loss: {val_loss}")
             # wandb.log({'val_loss': val_loss}, step=it)
             # writer.add_scaler()

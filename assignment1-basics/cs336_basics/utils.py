@@ -81,12 +81,13 @@ def gradient_clipping(parameters: Iterable[torch.nn.Parameter], max_l2_norm: flo
 
 
 def get_batch(
-    dataset: npt.NDArray, batch_size: int, context_length: int, device: str
+    dataset: npt.NDArray, batch_size: int, context_length: int, device: str, *, rng=None
 ) -> tuple[torch.Tensor, torch.Tensor]:
     
     # Sample the start indices for the dataset.
     max_sample_indices = len(dataset) - context_length - 1
-    batch_smaple_start_indices = np.random.randint(low=0, high=max_sample_indices + 1, size=batch_size, dtype=np.int64)
+    randint = np.random.randint if rng is None else rng.integers
+    batch_smaple_start_indices = randint(low=0, high=max_sample_indices + 1, size=batch_size, dtype=np.int64)
 
     # Abtain the indices table [batch_size, context_length].
     context_indices = np.arange(0, context_length)
